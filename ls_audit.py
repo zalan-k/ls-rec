@@ -739,7 +739,15 @@ def _local_zero(t: dict | None) -> dict | None:
         return {"ms": t["record_start_epoch_ms"],
                 "precision_s": 60 if t.get("record_start_accuracy") == "minute" else 1,
                 "claim": ls_witness.RECORD_START,
-                "how": t.get("record_start_source") or "measured here"}
+                "how": t.get("record_start_source") or "measured here",
+                #  AND ON A FROM-START PULL THIS IS A GUESS, not a reading.
+                #  The file opens at the broadcast start; the record start is
+                #  the poll interval after it, so offering this as frame zero
+                #  is offering the archive the exact number the column was
+                #  wrong by. Flagged rather than withheld, because the
+                #  settlement still wants the record start as a RECORD start
+                #  -- it is only `local_start_wall` that must not take it.
+                "guessed": bool(from_start)}
     return None
 
 
@@ -901,8 +909,15 @@ def _cap_evidence(config, cache, nas, prefix, platform, timings):
     #  says nothing, and the platform is the honest fallback: every YouTube
     #  capture this recorder makes is from-start, and no Twitch capture is.
     zero = _local_zero(t)
-    if zero:
-        saw("local_start_wall", zero["ms"] // 1000, zero["how"], zero["claim"])
+    #  NOTHING, RATHER THAN THE SPAWN TIME. A from-start capture whose frame
+    #  zero and broadcast start are both unknown -- which is what a platform
+    #  whose files this run could not see looks like -- has no reading to
+    #  offer, and proposing the record start overwrites a measured frame zero
+    #  with a number minutes late. #825: a correct 1795798834 became
+    #  1795799297, applied nine seconds after it was proposed, and every note
+    #  on that entry then seeked 7m43s early.
+    if zero and not zero.get("guessed"):
+        saw("local_start_wall", int(zero["ms"]) // 1000, zero["how"], zero["claim"])
         saw("local_start_precision_s", zero["precision_s"],
             "how precisely the file's own zero could be read")
     #  Fresh only. A stale `file_duration` is a measurement of a file that is
