@@ -525,6 +525,136 @@ def harvest_file(config: dict, path: str, *, force: bool = False) -> dict | None
     return harvest(config, header, force=force)
 
 
+def harvest_names(config: dict, paths: list[str]) -> dict:
+    """Fill the dictionary from merged chats that were harvested long ago.
+
+    THE BACKFILL, AND IT IS NOT A HARVEST. Names were not recorded until this
+    existed, so the dictionary starts empty while the pictures it describes
+    have been on disk for a year. Every one of those names is still sitting in
+    the header of the merged file it came from — in seven hundred headers,
+    each holding the emotes of one broadcast — and this is the pass that takes
+    the union of them.
+
+    WHAT IT DELIBERATELY DOES NOT DO, because running the ordinary harvest
+    over the whole archive does all three and none of them are wanted here:
+
+      - no network. Not one request, not even a conditional one. A name costs
+        nothing to learn and a picture already on disk costs nothing to keep.
+      - no Twitch token. `_helix_badges` is asked once per `harvest()` call,
+        so seven hundred files is seven hundred token fetches before any of
+        them looks at an emote. A badge's lookup key does not depend on the
+        url, so `{}` asks `_badge_targets` for the key and nothing else.
+      - no lookup churn, and no lookup WRITES. The ordinary pass loads and
+        saves an index per tree per file; this holds one document per tree for
+        the whole run and saves it once at the end. `index.json` is not opened
+        for writing at all, which is the other half of "this cannot break
+        anything that already works".
+
+    The headers are cheap: `read_header` stops at the line the messages array
+    opens on, so a hundred-megabyte log costs a few kilobytes to read.
+
+    AFTER THIS, NEVER AGAIN. Every ordinary sweep records the names of the
+    stream it is harvesting as it goes, so the dictionary stays true from here
+    without anybody remembering to do anything.
+    """
+    root = ls_archive.media_root(config)
+    if not root:
+        print("  ⚠ assets: no media root — set archive_media_root or check "
+              "that nas_path ends with archive_media_prefix")
+        return {}
+    trees = ("emotes", "badges", "gifts")
+    docs = {t: load_names(root, t) for t in trees}
+    out = {"files": 0, "unreadable": 0, "odd_files": 0, "odd_records": 0}
+    for t in trees:
+        out[f"{t}_named"] = 0
+
+    #  SAVED WHATEVER HAPPENS. Seven hundred files is one run with one write at
+    #  the end, so anything that got out of the loop — a shape nobody
+    #  anticipated, a Ctrl-C on file six hundred — would throw away everything
+    #  learned before it. A `finally` makes the work survive the surprise.
+    try:
+        for path in paths:
+            header = ls_chat.read_header(path)
+            if header is None:
+                out["unreadable"] += 1
+                print(f"  ⚠ assets: {os.path.basename(path)} is not a merged chat")
+                continue
+            try:
+                got = _names_in(header, docs)
+            except Exception as e:      # noqa: BLE001 — a backstop, see below
+                #  A file whose header is not even an object. Counted and
+                #  stepped over: one odd entry out of seven hundred must not
+                #  be the reason the other six hundred and ninety-nine are not
+                #  read. Anything it DID fold in before the throw is kept —
+                #  a name already learned is a name, whatever came after it.
+                out["odd_files"] += 1
+                print(f"  ⚠ assets: {os.path.basename(path)} — registry not in a "
+                      f"shape this reads ({type(e).__name__}); skipped")
+                continue
+            out["files"] += 1
+            out["odd_records"] += got.pop("odd")
+            for tree, n in got.items():
+                out[f"{tree}_named"] += n
+    finally:
+        for tree in trees:
+            if out[f"{tree}_named"]:
+                save_names(root, tree, docs[tree])
+
+    say = ", ".join(f"{out[f'{t}_named']} {t}" for t in trees if out[f"{t}_named"])
+    tail = [f"{out[k]} {w}" for k, w in (("unreadable", "unreadable"),
+                                         ("odd_files", "odd"),
+                                         ("odd_records", "odd records")) if out[k]]
+    print(f"  names     {out['files']} merged chats read"
+          + (f", {say} learned" if say else ", nothing new")
+          + (f" ({', '.join(tail)})" if tail else ""))
+    return out
+
+
+def _names_in(header: dict, docs: dict) -> dict:
+    """Fold one merged chat's registries into the dictionaries.
+
+    SHAPE-GUARDED RATHER THAN TRUSTED, at every level. These files were
+    written by several versions of the merger over a couple of years and not
+    all of them agree: a registry can be a list where a dict is expected, a
+    record can be a bare string, and a YouTube url can be a number. Measured,
+    not imagined — six shapes out of eight in a scratch archive took the whole
+    run down with an AttributeError before this.
+
+    A BAD RECORD IS ONE RECORD. The guard is innermost so that one unreadable
+    emote costs its own line and not the other hundred and nineteen in the
+    file beside it; the caller's own guard is a backstop for a header that is
+    not an object at all.
+    """
+    got = {t: 0 for t in docs}
+    got["odd"] = 0
+    for tree in docs:
+        source = header.get(tree)
+        if not isinstance(source, dict):
+            continue        # absent, or a shape with no registry in it
+        names = docs[tree]["names"]
+        for platform, records in source.items():
+            if not isinstance(platform, str) or not isinstance(records, dict):
+                continue
+            for key, rec in records.items():
+                if not isinstance(rec, dict):
+                    continue    # a v1 file, where these were bare strings
+                try:
+                    #  THE TARGET FUNCTIONS AND NOT A HAND-ROLLED KEY, so the
+                    #  dictionary is keyed exactly as the lookup is. Spelling
+                    #  `twitch/{id}` a second time here is how the two drift.
+                    target = (_emote_targets(platform, rec) if tree == "emotes"
+                              else _gift_targets(platform, key, rec) if tree == "gifts"
+                              else _badge_targets(platform, key, rec, {}))
+                    nm = _display_name(tree, key, rec) if target else None
+                except Exception:   # noqa: BLE001 — see the note above
+                    got["odd"] += 1
+                    continue
+                if target and nm and names.get(target[0]) != nm:
+                    names[target[0]] = nm
+                    got[tree] += 1
+    return got
+
+
 def main() -> None:
     import argparse
     ap = argparse.ArgumentParser(
@@ -532,8 +662,17 @@ def main() -> None:
     ap.add_argument("files", nargs="+", help="merged chat json file(s)")
     ap.add_argument("--force", action="store_true",
                     help="re-fetch even what the lookup already answers for")
+    ap.add_argument("--names-only", action="store_true",
+                    help="learn what each picture is called and fetch nothing; "
+                         "the one-off backfill for an archive harvested before "
+                         "names were recorded")
     args = ap.parse_args()
     config = ls_common.load_config()
+    if args.names_only:
+        #  One pass over every file, rather than a block of output per file:
+        #  seven hundred headings for a job with one answer is not a report.
+        harvest_names(config, args.files)
+        return
     for path in args.files:
         print(f"\n{os.path.basename(path)}")
         harvest_file(config, path, force=args.force)
