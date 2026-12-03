@@ -127,6 +127,74 @@ def save_index(root: str, tree: str, idx: dict) -> None:
             pass
 
 
+# ── the dictionary ─────────────────────────────────────────────────────────
+#
+# BESIDE THE LOOKUP, NOT INSIDE IT. `index.json` records fetch attempts — what
+# was tried, what came back, when, how many times — and a display name is not
+# one of those. Folding it in would move INDEX_VERSION, hand every consumer a
+# field with nothing to do with fetching, and leave the file half catalogue
+# until a full sweep had run. A second file keeps each one answering one
+# question, and both sit in the tree they describe.
+#
+# THE SAME KEY AS THE LOOKUP, so the two line up with no translation at either
+# end: `twitch/<id>`, `youtube/<channel>/<hash>`.
+#
+# WHY IT IS NEEDED AT ALL. A Twitch emote's id is `emotesv2_b8cd4a…`, and that
+# is the only thing written down anywhere once the raw dump is archived — so
+# the archive can show you a wall of pictures it cannot name, and `:Kappa:`
+# cannot be typed because nothing knows what Kappa is. The name is in hand
+# right here, as the registry's own key, and was being thrown away.
+NAMES_VERSION = 1
+
+
+def _names_path(root: str, tree: str) -> str:
+    return os.path.join(root, tree, "names.json")
+
+
+def load_names(root: str, tree: str) -> dict:
+    """What each id is called. Missing or unreadable starts empty, for the
+    reason `load_index` does: a cache that cannot be read is a thing to rebuild
+    rather than a reason to refuse to run."""
+    try:
+        with open(_names_path(root, tree), encoding="utf-8") as f:
+            got = json.load(f)
+        if got.get("version") == NAMES_VERSION and isinstance(got.get("names"), dict):
+            return got
+    except (OSError, ValueError):
+        pass
+    return {"version": NAMES_VERSION, "updated_at": None, "names": {}}
+
+
+def save_names(root: str, tree: str, doc: dict) -> None:
+    doc["updated_at"] = int(time.time())
+    path = _names_path(root, tree)
+    tmp = path + ".part"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"  ⚠ could not write {tree}/names.json ({e})")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _display_name(tree: str, key: str, rec: dict) -> str:
+    """What a person calls this picture.
+
+    An emote's registry key IS its name — `:Kappa:` — and is what gets typed.
+    A badge's key is already an address (`subscriber/6`), so the name worth
+    keeping is the title beside it, which is what the chat renderer puts in
+    the tooltip. A gift has neither and carries `alt` for the same purpose.
+    """
+    if tree == "emotes":
+        return key
+    return str(rec.get("title") or rec.get("alt") or key)
+
+
 def _fresh_failure(entry: dict | None, now: int) -> bool:
     return bool(entry and entry.get("gone") and now - (entry.get("at") or 0) < RETRY_AFTER_S)
 
@@ -363,6 +431,12 @@ def harvest(config: dict, header: dict, *, force: bool = False) -> dict:
         idx = load_index(root, tree)
         entries = idx["entries"]
         dirty = False
+        #  ACCUMULATED ACROSS RUNS like the lookup beside it: one merged file
+        #  names only the emotes that were used in one broadcast, so the
+        #  dictionary is the union of every sweep ever run.
+        ndoc = load_names(root, tree)
+        names = ndoc["names"]
+        ndirty = False
         for platform, records in source.items():
             if down:
                 break
@@ -381,6 +455,15 @@ def harvest(config: dict, header: dict, *, force: bool = False) -> dict:
                     out["skipped"] += 1
                     continue
                 lookup, rel, attempts = target
+                #  BEFORE THE FETCH DECISION, and deliberately: a name costs
+                #  no network, so it is recorded for everything the header
+                #  names — including ids already in the lookup, which is what
+                #  makes a plain re-sweep over the archive backfill the
+                #  dictionary without re-downloading a single picture.
+                nm = _display_name(tree, key, rec)
+                if nm and names.get(lookup) != nm:
+                    names[lookup] = nm
+                    ndirty = True
                 have = entries.get(lookup)
                 if not force:
                     # On disk AND in the lookup. Either alone is a claim rather
@@ -417,6 +500,8 @@ def harvest(config: dict, header: dict, *, force: bool = False) -> dict:
                     out[f"{tree}_gone"] += 1
         if dirty:
             save_index(root, tree, idx)
+        if ndirty:
+            save_names(root, tree, ndoc)
 
     if down:
         print("  ⚠ assets: nothing answered — no network from here. Nothing "
