@@ -99,10 +99,12 @@ class Msg:
     # messages and memberships carry these, so they cost nothing on the
     # ordinary line of chat.
     colors: Optional[dict] = None
-    # type='giftitem' only: YouTube's paid item-gifts -- a flower, a bag of
-    # ketchup chips -- which are NOT a gifted membership. That is type='gift',
-    # a different transaction with a different renderer, and conflating the
-    # two would have the archive announce a subscription for a dog treat.
+    # type='giftitem', and type='superchat' where the superchat is a paid
+    # STICKER: YouTube's paid item-gifts -- a flower, a bag of ketchup chips,
+    # a birthday cake -- which are NOT a gifted membership. That is
+    # type='gift', a different transaction with a different renderer, and
+    # conflating the two would have the archive announce a subscription for a
+    # dog treat.
     #
     # The value is the asset's key and nothing else. Its picture and its
     # description live in the converter's `gifts` registry, for the same
@@ -1024,7 +1026,19 @@ class YtdlpConverter(Converter):
                             ("liveChatSponsorshipsGiftPurchaseAnnouncementRenderer",
                              self._gift),
                             ("liveChatSponsorshipsGiftRedemptionAnnouncementRenderer",
-                             self._gift_redeem)):
+                             self._gift_redeem),
+                            # ── A viewModel, not a Renderer ────────────────
+                            # YouTube is moving these one at a time — the
+                            # heart is a viewModel inside a renderer, the
+                            # widget gift hides behind an elementRenderer,
+                            # and a gift sticker arrives as this. The suffix
+                            # is the only thing that changed; it is a gift
+                            # message and it is in the chat item stream like
+                            # any other. Measured on stream 832: the birthday
+                            # cake came through here, through the ticker, and
+                            # through nothing else — and this table only knew
+                            # names ending in `Renderer`, so it was dropped.
+                            ("giftMessageViewModel", self._gift_vm)):
                 if key in item:
                     return fn(item[key], ts)
         elif "addBannerToLiveChatCommand" in act:
@@ -1134,14 +1148,72 @@ class YtdlpConverter(Converter):
                    colors=_yt_colors(r))
 
     def _sticker(self, r, ts) -> Msg:
-        """A paid sticker. Same money as a superchat with no words in it —
-        the image is the message, and the archive has no copy of it."""
+        """Two different products wearing one renderer.
+
+        THE PAID STICKER states `purchaseAmountText`. It is a superchat whose
+        body is a picture instead of words, and it stays one.
+
+        THE GIFT STICKER states `purchaseText` instead — "Sent Happy
+        Birthday" — and no money anywhere in the renderer. Measured on a real
+        capture, not assumed: no `purchaseAmountText`, no flat colours, only
+        a `backgroundGradient`. Filing that as a superchat produced a money
+        row with no money in it, which is worse than saying nothing. It is a
+        gift, so it gets the row gifts get.
+
+        EITHER WAY THE PICTURE IS NOW KEPT, which it never was. It lives in
+        the same `/gift/assets/` directory the widget gifts come from, so
+        `_gift_key` reads it and the harvester already knows how to fetch it
+        — this adds a caller, not a pipeline.
+        """
+        url = _yt_best((r.get("sticker") or {}).get("thumbnails") or [])
+        # Protocol-relative, like the widget's attribution image.
+        if url and url.startswith("//"):
+            url = "https:" + url
+        key = _gift_key(url)
+        #  `["Sent ", "Happy Birthday"]` — the last run names the gift, and
+        #  it is a better description than the filename because YouTube
+        #  wrote it. No accessibility label is offered on this renderer.
+        runs = (r.get("purchaseText") or {}).get("runs") or []
+        name = (runs[-1].get("text") or "").strip() if runs else ""
+        if key:
+            self._gift_asset(key, url=url, alt=name or None)
+
+        base = dict(ts=ts, abs_ms=self._abs(r), id=r.get("id"),
+                    author=self._author(r), badges=self._badges(r) or None)
         amount, currency = parse_amount(
             (r.get("purchaseAmountText") or {}).get("simpleText", ""))
-        return Msg(type="superchat", ts=ts, abs_ms=self._abs(r), id=r.get("id"),
-                   author=self._author(r), badges=self._badges(r) or None,
-                   text=None, amount=amount, currency=currency,
-                   colors=_yt_colors(r))
+        if not amount:
+            return Msg(type="giftitem", **base, item=key)
+        return Msg(type="superchat", **base, text=None, item=key,
+                   amount=amount, currency=currency, colors=_yt_colors(r))
+
+    def _gift_vm(self, g, ts) -> Msg:
+        """A gift sticker, in YouTube's newer viewModel spelling.
+
+        The same transaction `_widget` files, with the pieces renamed:
+        `giftImage` for the picture, `giftImageA11yLabel` for what it shows
+        — in the very format `_gift_alt` already splits — and a plain
+        `authorName` with the handle's `@` on it.
+
+        WHAT IT DOES NOT CARRY is a channel id or a `timestampUsec`. Both are
+        absent from the viewModel, not missed by this: the id simply is not
+        there, and the clock is the line's own offset. `abs_ms` stays None
+        rather than being reconstructed, which is the same answer the merge
+        already counts under `unplaced_no_abs` — a made-up epoch would place
+        the row confidently in the wrong second.
+        """
+        url = _yt_best(((g.get("giftImage") or {}).get("sources")) or [])
+        if url and url.startswith("//"):
+            url = "https:" + url
+        key = _gift_key(url)
+        if key:
+            self._gift_asset(key, url=url,
+                             alt=_gift_alt(g.get("giftImageA11yLabel")))
+        name = ((g.get("authorName") or {}).get("content") or "").strip()
+        return Msg(type="giftitem", ts=ts, abs_ms=self._abs(g), id=g.get("id"),
+                   author={"id": "", "name": name[1:] if name.startswith("@")
+                           else name},
+                   item=key)
 
     def _member(self, r, ts) -> Msg:
         header = r.get("headerPrimaryText") or {}
