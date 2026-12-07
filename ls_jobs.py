@@ -63,6 +63,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 
 import ls_archive
 import ls_common
@@ -83,13 +84,24 @@ DEFAULTS = {
     # the job, and cutting a legitimate download short to satisfy a lease
     # nobody is contending for would be the wrong trade.
     "archive_fetch_timeout_s": 1800,
+    # Gelbooru and rule34.xxx refuse an anonymous caller. Free-tier read
+    # keys, one entry per `key` in BOORU:
+    #   "archive_booru_keys": {"gelbooru": {"api_key": "...", "user_id": "..."}}
+    # A site with no entry is simply asked anonymously, which is what the
+    # other six want anyway.
+    "archive_booru_keys": {},
     "archive_fetch_hosts": [
         "youtube.com", "youtu.be",
         "twitch.tv",
         "twitter.com", "x.com",
         # A booru POST page, which is a third kind of thing: not a video page
         # and not a direct file. `BOORU` above says what to do with one.
-        "danbooru.donmai.us",
+        # THE POST HOSTS ONLY. Every one of these serves its files from its
+        # own domain and `files` in BOORU is what guards that address, so a
+        # CDN host here would widen what a pasted link may be, for nothing.
+        "danbooru.donmai.us", "safebooru.donmai.us",
+        "gelbooru.com", "rule34.xxx", "safebooru.org",
+        "konachan.com", "konachan.net", "yande.re",
         # Not a yt-dlp site — a plain https download. These links expire, so a
         # job that sits in the queue overnight can find a dead url. That
         # reports as a failure carrying the host's own words, which is the
@@ -169,12 +181,86 @@ DIRECT_HOSTS = ("cdn.discordapp.com", "media.discordapp.net", "pbs.twimg.com")
 # the site's response, so without it a compromised or hostile booru could
 # point this worker at anything it liked, including an address inside the
 # network it is running on.
+# `engine` SAYS WHOSE SHAPE THE ANSWER IS IN, and it is the only thing that
+# differs between most of these: danbooru hands over categorised tag lists,
+# the other two hand over one flat list and answer a second `tags` endpoint
+# that gives a category per name. `key` names an entry in
+# `archive_booru_keys` for the two sites that refuse an anonymous caller.
 BOORU = {
     "danbooru.donmai.us": {
-        "api":   "https://danbooru.donmai.us/posts/{id}.json",
-        "files": "donmai.us",
+        "api":    "https://danbooru.donmai.us/posts/{id}.json",
+        "files":  "donmai.us",
+        "engine": "danbooru",
+    },
+    #  The same site and the same post numbers, showing only its tame half.
+    "safebooru.donmai.us": {
+        "api":    "https://safebooru.donmai.us/posts/{id}.json",
+        "files":  "donmai.us",
+        "engine": "danbooru",
+    },
+    "gelbooru.com": {
+        "api":    "https://gelbooru.com/index.php?page=dapi&s=post&q=index"
+                  "&json=1&id={id}",
+        "tags":   "https://gelbooru.com/index.php?page=dapi&s=tag&q=index"
+                  "&json=1&names={names}",
+        "files":  "gelbooru.com",
+        "engine": "gelbooru",
+        "key":    "gelbooru",
+    },
+    "rule34.xxx": {
+        "api":    "https://api.rule34.xxx/index.php?page=dapi&s=post&q=index"
+                  "&json=1&id={id}",
+        "tags":   "https://api.rule34.xxx/index.php?page=dapi&s=tag&q=index"
+                  "&json=1&names={names}",
+        "files":  "rule34.xxx",
+        "engine": "gelbooru",
+        "key":    "rule34",
+    },
+    #  Gelbooru 0.2, and no key needed. NOT `safebooru.donmai.us`, which is
+    #  danbooru: the two names are a trap and these are unrelated engines.
+    "safebooru.org": {
+        "api":    "https://safebooru.org/index.php?page=dapi&s=post&q=index"
+                  "&json=1&id={id}",
+        "tags":   "https://safebooru.org/index.php?page=dapi&s=tag&q=index"
+                  "&json=1&names={names}",
+        "files":  "safebooru.org",
+        "engine": "gelbooru",
+    },
+    "konachan.com": {
+        "api":    "https://konachan.com/post.json?tags=id:{id}",
+        "tags":   "https://konachan.com/tag.json?name={names}",
+        "files":  "konachan.com",
+        "engine": "moebooru",
+    },
+    "konachan.net": {
+        "api":    "https://konachan.net/post.json?tags=id:{id}",
+        "tags":   "https://konachan.net/tag.json?name={names}",
+        "files":  "konachan.net",
+        "engine": "moebooru",
+    },
+    "yande.re": {
+        "api":    "https://yande.re/post.json?tags=id:{id}",
+        "tags":   "https://yande.re/tag.json?name={names}",
+        "files":  "yande.re",
+        "engine": "moebooru",
     },
 }
+
+# Each engine's own tag numbering, mapped to the archive's namespaces. A
+# number absent here folds to `general`, which the archive parks if it
+# disagrees; `BOORU_DROP` is for the numbers that mean DO NOT USE THIS WORD.
+# Moebooru's 5 is a doujin circle, which is a credit, so it lands on artist.
+BOORU_TYPE = {
+    "gelbooru": {0: "general", 1: "artist", 3: "copyright", 4: "character",
+                 5: "meta"},
+    "moebooru": {0: "general", 1: "artist", 3: "copyright", 4: "character",
+                 5: "artist"},
+}
+BOORU_DROP = {"gelbooru": {6}, "moebooru": {6}}
+
+# How many names one batched tag request carries. Gelbooru takes a whole
+# post's worth; moebooru answers one name per call and ignores this.
+BOORU_NAMES_PER_ASK = 40
 
 # Danbooru's four categorised lists, and the namespace the archive files each
 # under. The artist is NOT here: it travels in `handles`, because over there
@@ -1254,7 +1340,82 @@ def _booru_site(host: str) -> dict | None:
     return None
 
 
-def _booru_post(url: str, spec: dict, timeout: int):
+def _booru_key(config: dict, spec: dict) -> str:
+    """`&api_key=…&user_id=…` for a site that needs one, else ``""``."""
+    name = spec.get("key")
+    if not name:
+        return ""
+    pair = (setting(config, "archive_booru_keys") or {}).get(name) or {}
+    k = str(pair.get("api_key") or "").strip()
+    u = str(pair.get("user_id") or "").strip()
+    if not (k and u):
+        return ""
+    q = urllib.parse.quote
+    return f"&api_key={q(k)}&user_id={q(u)}"
+
+
+def _booru_tag_rows(body: bytes) -> list[dict]:
+    """The tag rows out of whichever envelope they came in.
+
+    `json=1` IS A REQUEST AND NOT A PROMISE on this endpoint: gelbooru honours
+    it, rule34.xxx and safebooru answer XML regardless. Same rows either way.
+    """
+    try:
+        doc = json.loads(body)
+    except Exception:                            # noqa: BLE001
+        try:
+            root = ET.fromstring(body.decode("utf-8", "replace"))
+        except Exception:                        # noqa: BLE001
+            return []
+        return [dict(e.attrib) for e in root.iter("tag")]
+    if isinstance(doc, dict):
+        doc = doc.get("tag", doc)
+    if isinstance(doc, dict):
+        doc = [doc]
+    return [r for r in doc if isinstance(r, dict)] if isinstance(doc, list) else []
+
+
+def _booru_kinds(spec: dict, names: list, timeout: int, auth: str) -> dict:
+    """`{tag name: namespace}` from the site's tag endpoint, as far as it got.
+
+    A NAME NOBODY COULD KIND IS NOT A FAILURE: it travels as `general` and
+    the archive parks it if its own table disagrees, which is the safe end of
+    that. So every error here is swallowed on purpose — the fetch itself is
+    not at stake.
+    """
+    tmpl = spec.get("tags")
+    table = BOORU_TYPE.get(spec.get("engine")) or {}
+    drop = BOORU_DROP.get(spec.get("engine")) or set()
+    if not tmpl or not names:
+        return {}
+    if spec.get("engine") == "gelbooru":
+        step = BOORU_NAMES_PER_ASK
+        batches = [" ".join(names[i:i + step])
+                   for i in range(0, len(names), step)]
+    else:
+        batches = list(names)
+    out = {}
+    for batch in batches:
+        api = tmpl.format(names=urllib.parse.quote(batch)) + auth
+        req = urllib.request.Request(api, headers={
+            "user-agent": BOORU_UA, "accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                rows = _booru_tag_rows(r.read())
+        except Exception:                        # noqa: BLE001
+            continue
+        for row in rows:
+            name = str(row.get("name") or "")
+            ty = row.get("type")
+            if isinstance(ty, str) and ty.strip().lstrip("-").isdigit():
+                ty = int(ty)
+            if not name or not isinstance(ty, int):
+                continue
+            out[name] = "" if ty in drop else table.get(ty, "general")
+    return out
+
+
+def _booru_post(url: str, spec: dict, timeout: int, config: dict | None = None):
     """`(media_url, ext, handles, keys, error)` for one booru post.
 
     ONE REQUEST AND NO RETRY. A post that answers 403 or 404 is a fact to
@@ -1265,10 +1426,15 @@ def _booru_post(url: str, spec: dict, timeout: int):
     #  konachan and yande.re both are. Written now rather than when the second
     #  site arrives: the regex is the cheap half and a second one would be a
     #  second thing to find.
-    m = re.search(r"/posts?(?:/show)?/(\d+)", urllib.parse.urlparse(url).path)
-    if not m:
+    u = urllib.parse.urlparse(url)
+    m = re.search(r"/posts?(?:/show)?/(\d+)", u.path)
+    #  Gelbooru's family puts it in the query instead: `index.php?...&id=N`.
+    pid = m.group(1) if m else (
+        urllib.parse.parse_qs(u.query).get("id") or [""])[0]
+    if not pid.isdigit():
         return (None, None, [], [], "that address has no post number in it")
-    api = spec["api"].format(id=m.group(1))
+    auth = _booru_key(config or {}, spec)
+    api = spec["api"].format(id=pid) + auth
     req = urllib.request.Request(api, headers={
         "user-agent": BOORU_UA, "accept": "application/json"})
     try:
@@ -1279,7 +1445,10 @@ def _booru_post(url: str, spec: dict, timeout: int):
     except Exception as e:                       # noqa: BLE001
         return (None, None, [], [], f"{type(e).__name__}: {e}"[:200])
 
-    #  Some of this family answer with a list of one.
+    #  Some of this family answer with a list of one, and gelbooru wraps that
+    #  list in a `post` key.
+    if isinstance(doc, dict) and isinstance(doc.get("post"), list):
+        doc = doc["post"][0] if doc["post"] else {}
     if isinstance(doc, list):
         doc = doc[0] if doc else {}
     if not isinstance(doc, dict) or not doc:
@@ -1306,16 +1475,27 @@ def _booru_post(url: str, spec: dict, timeout: int):
         return (None, None, [], [],
                 f"that post's file is at {mh or 'nowhere'}, which is not {spec['files']}")
 
-    ext = "." + (doc.get("file_ext") or media.rsplit(".", 1)[-1] or "bin").lower()
-    handles = [t for t in (doc.get("tag_string_artist") or "").split() if t]
-    keys = []
-    for field, ns in BOORU_NS.items():
-        for t in (doc.get(field) or "").split():
-            if t:
-                #  `ns:tag` is how the archive is told a category — see
-                #  `readContentKey` over there. The underscores stay: it
-                #  slugifies, and the raw word is what an alias is keyed on.
-                keys.append(f"{ns}:{t}")
+    ext = "." + (doc.get("file_ext")
+                 or media.split("?")[0].rsplit(".", 1)[-1] or "bin").lower()
+    #  `ns:tag` is how the archive is told a category — see `readContentKey`
+    #  over there. The underscores stay: it slugifies, and the raw word is
+    #  what an alias is keyed on. The ARTIST is not among them: it travels in
+    #  `handles`, because over there an artist has its own table and its own
+    #  alias road.
+    if spec.get("engine", "danbooru") == "danbooru":
+        handles = [t for t in (doc.get("tag_string_artist") or "").split() if t]
+        keys = [f"{ns}:{t}" for field, ns in BOORU_NS.items()
+                for t in (doc.get(field) or "").split() if t]
+        return (media, ext, handles, keys, None)
+
+    #  ONE FLAT LIST AND A SECOND REQUEST FOR WHAT IS IN IT. These engines
+    #  group their tags in the rendered page and not in the post's answer, so
+    #  the categories come from the tag endpoint or not at all.
+    flat = [t for t in str(doc.get("tags") or "").split() if t]
+    kinds = _booru_kinds(spec, flat, timeout, auth)
+    handles = [t for t in flat if kinds.get(t) == "artist"]
+    keys = [f"{kinds.get(t) or 'general'}:{t}" for t in flat
+            if kinds.get(t) != "artist" and kinds.get(t, "general") != ""]
     return (media, ext, handles, keys, None)
 
 
@@ -1441,7 +1621,8 @@ def do_fetch(config: dict, job: dict):
             #  and the API is also where the metadata is. That is the whole
             #  reason this branch exists: a direct file url already worked
             #  and arrived with nothing attached to it.
-            media, ext, handles, keys, why = _booru_post(url, booru, timeout)
+            media, ext, handles, keys, why = _booru_post(url, booru, timeout,
+                                                         config)
             if why:
                 return ("failed", None, why)
             tmp = stem + (ext if ext in KEEP_EXT else _direct_ext(media))
