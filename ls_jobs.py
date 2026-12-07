@@ -87,6 +87,9 @@ DEFAULTS = {
         "youtube.com", "youtu.be",
         "twitch.tv",
         "twitter.com", "x.com",
+        # A booru POST page, which is a third kind of thing: not a video page
+        # and not a direct file. `BOORU` above says what to do with one.
+        "danbooru.donmai.us",
         # Not a yt-dlp site — a plain https download. These links expire, so a
         # job that sits in the queue overnight can find a dead url. That
         # reports as a failure carrying the host's own words, which is the
@@ -146,6 +149,47 @@ DEFAULTS = {
 # limiting rather than as "that post has pictures in it". The picture itself
 # is a plain file on a CDN, which is the case this branch already exists for.
 DIRECT_HOSTS = ("cdn.discordapp.com", "media.discordapp.net", "pbs.twimg.com")
+
+# ── A BOORU POST, WHICH IS NEITHER OF THE TWO ROADS ABOVE ─────────────────
+#
+# yt-dlp has no image support and a post page is not a direct file, so a
+# pasted booru link could only ever download HTML. The way through is the
+# site's own JSON API: documented, stable, one request, and not scraping.
+#
+# THE METADATA IS THE POINT. A direct file url works today if the host is
+# allowed, and it is worthless to this archive — it carries no artist, no
+# characters, no copyright. The API answers with all of them, categorised,
+# which is the same claim the browser extension makes when it pushes a post
+# by hand. Both roads end at `applySourceTags` over there.
+#
+# ONE ENTRY AT A TIME, each proved end to end before the next is added:
+# `api` takes the post number, `files` is the host its media must come from,
+# and `read` turns the answer into (media url, extension, handles, keys).
+# `files` IS A SECURITY CHECK AND NOT A TIDY-UP: the file address comes from
+# the site's response, so without it a compromised or hostile booru could
+# point this worker at anything it liked, including an address inside the
+# network it is running on.
+BOORU = {
+    "danbooru.donmai.us": {
+        "api":   "https://danbooru.donmai.us/posts/{id}.json",
+        "files": "donmai.us",
+    },
+}
+
+# Danbooru's four categorised lists, and the namespace the archive files each
+# under. The artist is NOT here: it travels in `handles`, because over there
+# an artist has its own table and its own alias road.
+BOORU_NS = {
+    "tag_string_character": "character",
+    "tag_string_copyright": "copyright",
+    "tag_string_meta":      "meta",
+    "tag_string_general":   "general",
+}
+
+# Say who is calling. Danbooru's API terms ask for it, and an honest one is
+# how a rate limit gets aimed at this worker rather than at every caller
+# sharing its address.
+BOORU_UA = "flatfox-archive/1.0 (+https://flatfox.live; archival, one request per post)"
 
 # The archive's own word for a transfer that has not finished. Its quarantine
 # view reads this prefix and shows such a file as `unfinished` rather than as
@@ -1201,14 +1245,92 @@ def _direct_ext(url: str) -> str:
     return fmt if fmt in KEEP_EXT else ".mp4"
 
 
-def _direct_download(url: str, dest: str, max_bytes: int, timeout: int) -> str | None:
+def _booru_site(host: str) -> dict | None:
+    """The entry for this host, or None. Matched on a dot boundary."""
+    h = (host or "").lower().rstrip(".")
+    for name, spec in BOORU.items():
+        if h == name or h.endswith("." + name):
+            return spec
+    return None
+
+
+def _booru_post(url: str, spec: dict, timeout: int):
+    """`(media_url, ext, handles, keys, error)` for one booru post.
+
+    ONE REQUEST AND NO RETRY. A post that answers 403 or 404 is a fact to
+    report, not a thing to grind on — and a booru that is rate-limiting this
+    worker wants fewer requests, not the same number again.
+    """
+    #  `/posts/<id>` is danbooru's and `/post/show/<id>` is Moebooru's, which
+    #  konachan and yande.re both are. Written now rather than when the second
+    #  site arrives: the regex is the cheap half and a second one would be a
+    #  second thing to find.
+    m = re.search(r"/posts?(?:/show)?/(\d+)", urllib.parse.urlparse(url).path)
+    if not m:
+        return (None, None, [], [], "that address has no post number in it")
+    api = spec["api"].format(id=m.group(1))
+    req = urllib.request.Request(api, headers={
+        "user-agent": BOORU_UA, "accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            doc = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return (None, None, [], [], f"the site answered {e.code} for that post")
+    except Exception as e:                       # noqa: BLE001
+        return (None, None, [], [], f"{type(e).__name__}: {e}"[:200])
+
+    #  Some of this family answer with a list of one.
+    if isinstance(doc, list):
+        doc = doc[0] if doc else {}
+    if not isinstance(doc, dict) or not doc:
+        return (None, None, [], [], "the site answered with nothing about that post")
+    if doc.get("is_deleted") or doc.get("is_banned"):
+        return (None, None, [], [], "that post has been deleted on the site")
+
+    media = (doc.get("file_url") or "").strip()
+    if not media:
+        #  THE ONE REFUSAL WORTH SPELLING OUT. Danbooru withholds the file
+        #  address from an anonymous caller on some posts; the tags came back
+        #  fine and the bytes are simply not on offer. Anything vaguer here
+        #  would report as a network fault and send somebody looking in the
+        #  wrong place.
+        return (None, None, [], [],
+                "the site did not give a file address for that post "
+                "(it may need an account)")
+    #  See `files` in BOORU: the address came from the SITE, so where it is
+    #  allowed to point is this worker's decision and not the site's.
+    parts = urllib.parse.urlparse(media)
+    mh = (parts.hostname or "").lower()
+    if parts.scheme != "https" or not (mh == spec["files"]
+                                       or mh.endswith("." + spec["files"])):
+        return (None, None, [], [],
+                f"that post's file is at {mh or 'nowhere'}, which is not {spec['files']}")
+
+    ext = "." + (doc.get("file_ext") or media.rsplit(".", 1)[-1] or "bin").lower()
+    handles = [t for t in (doc.get("tag_string_artist") or "").split() if t]
+    keys = []
+    for field, ns in BOORU_NS.items():
+        for t in (doc.get(field) or "").split():
+            if t:
+                #  `ns:tag` is how the archive is told a category — see
+                #  `readContentKey` over there. The underscores stay: it
+                #  slugifies, and the raw word is what an alias is keyed on.
+                keys.append(f"{ns}:{t}")
+    return (media, ext, handles, keys, None)
+
+
+def _direct_download(url: str, dest: str, max_bytes: int, timeout: int,
+                     headers: dict | None = None) -> str | None:
     """A plain https GET with a hard byte ceiling. Returns an error, or None.
 
     Streamed in chunks and stopped at the cap rather than read into memory:
     the cap is what makes an unbounded url safe to pull at all, and a Discord
     attachment can be anything somebody dropped in a channel.
     """
-    req = urllib.request.Request(url, headers={"user-agent": "ls-rec/jobs"})
+    #  `headers` is how a host that wants a Referer gets one — pximg and
+    #  gelbooru both do, and that is a header rather than a browser.
+    req = urllib.request.Request(url, headers={"user-agent": "ls-rec/jobs",
+                                               **(headers or {})})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             declared = r.headers.get("content-length")
@@ -1300,12 +1422,41 @@ def do_fetch(config: dict, job: dict):
         #  `x_post` would answer None after parsing the path for a `/status/`
         #  that is not there, which is correct and is still a question worth
         #  not asking.
+        #  What a booru said about the post, when it was one. Set in the
+        #  branch below and read at the return: a fetch reports what it
+        #  LEARNED as well as what it downloaded, and for a booru that is
+        #  most of the point.
+        source = None
         own = None
         if _is_x(host) and host not in DIRECT_HOSTS:
             xdoc = x_post(url, timeout=8, tries=1)
             own = x_own_media(xdoc)
 
-        if host in DIRECT_HOSTS:
+        booru = _booru_site(host)
+        if booru:
+            #  THE POST'S OWN WORDS, ASKED FOR FIRST AND REPORTED WHATEVER
+            #  HAPPENS NEXT. A booru post page is neither a video page nor a
+            #  direct file — yt-dlp downloads HTML from it and the plain GET
+            #  road downloads the same HTML — so the API is the only road,
+            #  and the API is also where the metadata is. That is the whole
+            #  reason this branch exists: a direct file url already worked
+            #  and arrived with nothing attached to it.
+            media, ext, handles, keys, why = _booru_post(url, booru, timeout)
+            if why:
+                return ("failed", None, why)
+            tmp = stem + (ext if ext in KEEP_EXT else _direct_ext(media))
+            #  The post page as the Referer, because it is true and because
+            #  the next site along will want one.
+            err = _direct_download(media, tmp, max_bytes, timeout,
+                                   headers={"referer": url})
+            if err:
+                return ("failed", None, err)
+            #  NO `site` IN THIS. The archive decides whose namespace these
+            #  words are in, from the address it stored itself — see
+            #  `siteOfHost` over there. A worker that named the site would be
+            #  claiming something it was told by a url somebody pasted.
+            source = {"handles": handles, "keys": keys}
+        elif host in DIRECT_HOSTS:
             # No page to parse and no duration to ask for: the ceiling is
             # bytes, and the duration is checked once the file is here.
             tmp = stem + _direct_ext(url)
@@ -1454,6 +1605,13 @@ def do_fetch(config: dict, job: dict):
         #  Four only when there is something to say. `handle` answers in three
         #  and the loop pads it, so a post with no hashtags on it reports
         #  exactly what it did before.
+        if source:
+            #  THE COUNT IN THE LOG AND THE WORDS IN THE REPORT. A booru post
+            #  carries thirty-odd tags; the log line is read by a person and
+            #  the report is read by the archive.
+            logger.info(f"fetch {host}: {final}, {_mb(got)}, "
+                        f"{len(source['handles'])} artist, {len(source['keys'])} tags")
+            return ("done", final, None, {"source": source})
         return ("done", final, None, {"hashtags": tags}) if tags else ("done", final, None)
 
     except subprocess.TimeoutExpired:
