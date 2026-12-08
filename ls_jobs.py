@@ -1714,15 +1714,16 @@ def do_fetch(config: dict, job: dict):
                     #  "there is no video on that post", it is "this post is
                     #  not visible from here", and saying the first was S36.
                     if _is_x(host) and x_thin(xdoc):
+                        #  WHAT THE PERSON UPLOADING NEEDS TO KNOW, and
+                        #  nothing else. The old sentence explained the embed
+                        #  endpoint, the four reasons X hides a post and how
+                        #  to copy an image address — true, and none of it
+                        #  theirs to act on: the row is kept, the placeholder
+                        #  stands in, and an editor fetches the bytes.
                         return ("failed", None,
-                                "this recorder cannot see that post. X serves "
-                                "nothing to a signed-out caller for one that is "
-                                "NSFW, age-restricted, protected or deleted, and "
-                                "the embed endpoint came back empty twice. If it "
-                                "is a picture you want, right-click it, copy the "
-                                "IMAGE address \u2014 a pbs.twimg.com link \u2014 "
-                                "and paste that: a direct media link is not "
-                                "behind the wall.")
+                                "Some media from NSFW posts on X might not "
+                                "show immediately. Your post is recorded and "
+                                "will be published once reviewed.")
                     return ("failed", None, _explain(said))
                 tmp = stem + _direct_ext(pic[0])
                 err = _direct_download(pic[0], tmp, max_bytes, timeout)
