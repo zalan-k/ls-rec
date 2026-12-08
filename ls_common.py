@@ -303,8 +303,6 @@ def ytdlp_live_cmd(config: dict, url: str, platform: str, output_template: str,
         ]
         if from_start:
             extra = ["--live-from-start"] + extra
-            if config.get("yt_refresh_plugin"):
-                extra += ["--plugin-dirs", os.path.join(SCRIPT_DIR, "ytdlp_plugins")]
     
     else:  # twitch
         fmt = "best"
@@ -1392,73 +1390,208 @@ def obsidian_append_note(config: dict, index: int, text: str) -> bool:
 # Bumped when the recorder's coverage changes, never for a bug fix that does
 # not. 1 was PRIVMSG only — everything else was dropped by the parser before
 # the command was read. 2 sees USERNOTICE, CLEARCHAT and CLEARMSG.
-CHAT_RECORDER_VERSION = 2
+#  3: the capture reconnects, so a file can carry `_gap` entries. A v2 file
+#  that is short is short for an unknown reason; a v3 file that is short says
+#  so in the file, which is the whole difference.
+CHAT_RECORDER_VERSION = 3
+
+CHAT_RECONNECT_BACKOFF = (1, 2, 4, 8, 15, 30, 60)
+#  Twitch PINGs an idle connection about every five minutes. Nothing at all
+#  for this long means the socket is dead whatever it claims: a NAT or a load
+#  balancer that drops a connection without a FIN leaves a half-open socket
+#  that answers every recv with a timeout, for ever, in silence.
+CHAT_SILENCE_S = 600
+
+
+def _twitch_irc_connect(channel: str):
+    """A joined, tagged IRC socket. Raises if it cannot get one."""
+    sock = socket.socket()
+    sock.settimeout(5.0)
+    sock.connect(("irc.chat.twitch.tv", 6667))
+    sock.send(b"CAP REQ :twitch.tv/tags twitch.tv/commands\r\n")
+    sock.send(f"NICK justinfan{int(time.time()) % 99999}\r\n".encode())
+    sock.send(f"JOIN #{channel.lower()}\r\n".encode())
+    return sock
+
+
+def _irc_command(line: str) -> str:
+    """The command word, whether or not the line carries tags or a prefix."""
+    parts = line.split(" ")
+    if parts and parts[0].startswith("@"):
+        parts = parts[1:]
+    if parts and parts[0].startswith(":"):
+        parts = parts[1:]
+    return parts[0].upper() if parts else ""
 
 
 def record_twitch_chat(channel: str, stream_start_ms: int, output_path: str,
                        stop_event, logger=None) -> None:
-    """Block and record Twitch chat to a JSON file."""
-    sock = socket.socket()
-    sock.settimeout(5.0)
+    """Block and record Twitch chat to a JSON file.
 
-    try:
-        sock.connect(("irc.chat.twitch.tv", 6667))
-        sock.send(b"CAP REQ :twitch.tv/tags twitch.tv/commands\r\n")
-        sock.send(f"NICK justinfan{int(time.time()) % 99999}\r\n".encode())
-        sock.send(f"JOIN #{channel.lower()}\r\n".encode())
-        if logger:
-            logger.info(f"Connected to Twitch IRC for #{channel}")
+    IT RECONNECTS, AND IT USED NOT TO. One `break` on any exception ended the
+    capture for good, and the file was still closed properly — so what came
+    home was valid JSON, just short, with nothing anywhere saying the socket
+    had died an hour in. Twitch drops long-lived anonymous connections as a
+    matter of routine and sends `RECONNECT` before maintenance; neither was
+    survivable.
 
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write("[\n")
-            # A header line, so a reader can tell what this capture was ABLE
-            # to see. Every capture written before this existed is missing all
-            # of its USERNOTICE and CLEARCHAT/CLEARMSG traffic, and nothing in
-            # the file says so — an archive that cannot tell "nothing was
-            # deleted" from "this recorder could not see deletions" will state
-            # the first when it means the second.
-            #
-            # Shaped as a message with a type nothing handles, so every older
-            # reader skips it exactly the way it skips a PING.
-            json.dump({"message_type": "_meta", "recorder": CHAT_RECORDER_VERSION,
-                       "channel": channel.lower(),
-                       "started_ms": int(stream_start_ms)}, f)
-            f.write(",\n")
-            first = True
-            buf = ""
+    THE TWO SILENT DEATHS ARE THE POINT. `recv` on a closed socket returns
+    b"" and does NOT raise, so the old loop spun on an empty buffer for ever,
+    at full tilt, recording nothing. A half-open socket — dropped with no FIN
+    — answers every recv with a timeout instead, which the old loop treated
+    as "nothing to read" and also rode out for ever. Neither produced a log
+    line, which is why the recorder log of a cut-off capture looks perfect.
 
-            while not stop_event.is_set():
-                try:
-                    buf += sock.recv(4096).decode("utf-8", errors="replace")
-                    while "\r\n" in buf:
-                        line, buf = buf.split("\r\n", 1)
-                        if line.startswith("PING"):
-                            sock.send(b"PONG :tmi.twitch.tv\r\n")
-                            continue
-                        msg = _parse_irc_message(line, stream_start_ms)
-                        if msg:
-                            if not first:
-                                f.write(",\n")
-                            json.dump(msg, f, ensure_ascii=False)
-                            first = False
-                except socket.timeout:
-                    continue
-                except Exception as e:
-                    if logger:
-                        logger.error(f"IRC recv error: {e}")
+    A GAP IS WRITTEN WHERE IT HAPPENED. `_gap` carries how long was missed,
+    so a short chat can be told from a quiet one by anything that reads the
+    file. Readers skip an unrecognised `message_type` the way they skip
+    `_meta`.
+    """
+    attempt = 0
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write("[\n")
+        # A header line, so a reader can tell what this capture was ABLE
+        # to see. Every capture written before this existed is missing all
+        # of its USERNOTICE and CLEARCHAT/CLEARMSG traffic, and nothing in
+        # the file says so — an archive that cannot tell "nothing was
+        # deleted" from "this recorder could not see deletions" will state
+        # the first when it means the second.
+        #
+        # Shaped as a message with a type nothing handles, so every older
+        # reader skips it exactly the way it skips a PING.
+        json.dump({"message_type": "_meta", "recorder": CHAT_RECORDER_VERSION,
+                   "channel": channel.lower(),
+                   "started_ms": int(stream_start_ms)}, f)
+        f.write(",\n")
+        first = True
+        reconnects = 0
+        down_since = None
+
+        while not stop_event.is_set():
+            sock = None
+            try:
+                sock = _twitch_irc_connect(channel)
+            except Exception as e:                      # noqa: BLE001
+                if logger:
+                    logger.warning(f"Twitch IRC connect failed for #{channel}: {e}")
+                if not _chat_wait(stop_event, CHAT_RECONNECT_BACKOFF[
+                        min(attempt, len(CHAT_RECONNECT_BACKOFF) - 1)]):
                     break
+                attempt += 1
+                continue
 
-            f.write("\n]")
-        if logger:
-            logger.info(f"Chat recording finished: {os.path.basename(output_path)}")
-    except Exception as e:
-        if logger:
-            logger.error(f"IRC connection error: {e}")
-    finally:
+            if logger:
+                logger.info(f"{'Rec' if reconnects else 'C'}onnected to Twitch"
+                            f" IRC for #{channel}"
+                            + (f" (reconnect {reconnects})" if reconnects else ""))
+            #  A CONNECTION THAT STAYS UP IS WHAT RESETS THE BACKOFF, not one
+            #  that is merely made: a socket that is accepted and dropped a
+            #  second later would otherwise reconnect in a tight loop for ever.
+            attempt = 0
+            if down_since is not None:
+                lost = int(time.time() * 1000) - down_since
+                now_ms = int(time.time() * 1000)
+                if not first:
+                    f.write(",\n")
+                json.dump({"message_type": "_gap",
+                           "ts": int((now_ms - stream_start_ms) * 1000),
+                           "abs_ms": now_ms, "lost_ms": lost,
+                           "reconnects": reconnects,
+                           "reason": "the connection to Twitch chat dropped"}, f)
+                first = False
+                f.flush()
+                if logger:
+                    logger.warning(
+                        f"Twitch chat was down {lost / 1000:.0f}s for #{channel};"
+                        f" the gap is written into the capture")
+                down_since = None
+
+            why, first = _twitch_irc_pump(sock, f, first, stop_event,
+                                          stream_start_ms)
+            try:
+                sock.close()
+            except Exception:
+                pass
+            if stop_event.is_set():
+                break
+            #  Only now is it down: the pump returned because the connection
+            #  ended, and the clock on the gap starts there rather than at the
+            #  last message, which may have been an hour before in a quiet chat.
+            down_since = int(time.time() * 1000)
+            reconnects += 1
+            if logger:
+                logger.warning(f"Twitch IRC for #{channel} ended ({why});"
+                               f" reconnecting ({reconnects})")
+            if not _chat_wait(stop_event, CHAT_RECONNECT_BACKOFF[0]):
+                break
+
+        f.write("\n]")
+    if logger:
+        logger.info(f"Chat recording finished: {os.path.basename(output_path)}"
+                    + (f" ({reconnects} reconnect"
+                       f"{'' if reconnects == 1 else 's'})" if reconnects else ""))
+
+
+def _chat_wait(stop_event, seconds: float) -> bool:
+    """Sleep, but answer a stop inside a second. False means stop."""
+    end = time.time() + seconds
+    while time.time() < end:
+        if stop_event.is_set():
+            return False
+        time.sleep(min(1.0, end - time.time()))
+    return not stop_event.is_set()
+
+
+def _twitch_irc_pump(sock, f, first: bool, stop_event, stream_start_ms: int):
+    """Read until the connection ends. Returns `(why, first)`.
+
+    Everything that ends a connection is a RETURN, never a break out of the
+    function that owns the file: the caller reconnects and goes on writing
+    into the same array.
+    """
+    buf = ""
+    last_rx = time.time()
+    while not stop_event.is_set():
         try:
-            sock.close()
-        except Exception:
-            pass
+            chunk = sock.recv(4096)
+        except socket.timeout:
+            #  SILENCE IS NOT HEALTH. Twitch PINGs an idle connection; nothing
+            #  at all for ten minutes is a socket that was dropped without a
+            #  FIN, which answers every recv this way for ever.
+            if time.time() - last_rx > CHAT_SILENCE_S:
+                return "silent for ten minutes", first
+            continue
+        except Exception as e:                          # noqa: BLE001
+            return f"recv error: {e}", first
+        #  b"" IS A CLOSED CONNECTION AND NOT AN EMPTY READ. It does not
+        #  raise, so the old loop added it to the buffer and went round again,
+        #  for ever, at full tilt.
+        if not chunk:
+            return "the other end closed it", first
+        last_rx = time.time()
+        buf += chunk.decode("utf-8", errors="replace")
+        while "\r\n" in buf:
+            line, buf = buf.split("\r\n", 1)
+            cmd = _irc_command(line)
+            if cmd == "PING":
+                try:
+                    sock.send(b"PONG :tmi.twitch.tv\r\n")
+                except Exception as e:                  # noqa: BLE001
+                    return f"could not answer a PING: {e}", first
+                continue
+            #  TWITCH ASKS FOR THIS before it takes a server out, and the old
+            #  loop dropped it on the floor: it is not a PING and the message
+            #  regex wants tags, so it matched nothing and the close that
+            #  followed arrived as one of the two silences above.
+            if cmd == "RECONNECT":
+                return "Twitch asked us to reconnect", first
+            msg = _parse_irc_message(line, stream_start_ms)
+            if msg:
+                if not first:
+                    f.write(",\n")
+                json.dump(msg, f, ensure_ascii=False)
+                first = False
+    return "stopped", first
 
 
 # One line off the wire. The prefix is OPTIONAL, and that is the whole point:
