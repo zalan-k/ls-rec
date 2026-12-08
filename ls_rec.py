@@ -48,6 +48,11 @@ SOCKET_PATH = "/tmp/livestream-recorder.sock"
 SAMPLE_INTERVAL_S    = 10     # file-size sample period
 SAMPLE_WINDOW        = 12     # ~2 min of samples kept per stream
 WATCHDOG_STALL_S     = 300    # kill yt-dlp if file hasn't grown this long
+#  A capture this long is one worth re-pulling from the start when its
+#  manifest dies under it. Five hours on the dot, because that is where the
+#  failure lives and a re-pull is hours of bandwidth: a two-hour stream that
+#  dies this way completes as it always did.
+RECOVER_AFTER_S      = 5 * 3600
 STALL_DISPLAY_S      = 30     # status shows STALLED after this long
 BITRATE_PROBE_MIN_MB = 30     # ffprobe once file reaches this size
 RESTART_MAX          = 10     # bounded restart attempts per stream
@@ -1184,7 +1189,16 @@ class LivestreamRecorder:
         platform = stream["platform"]
         title    = stream["stream_title"]
 
-        if stream["_from_start"]:
+        if stream.get("_recover_now"):
+            #  FROM THE START, INTO A NEW PART. The only spawn that is both:
+            #  part01's own download cannot be resumed once yt-dlp has merged
+            #  it, so the broadcast is fetched again beside it and the merge
+            #  keeps whichever reaches the end — see `_overlapping_parts`,
+            #  which exists to stop the two being concatenated.
+            stream["_recover_now"] = False
+            stream["_part_num"] += 1
+            part_num = stream["_part_num"]
+        elif stream["_from_start"]:
             part_num = 1
             stream["_part_num"] = 1
         elif stream.get("_retry_part"):
@@ -1220,6 +1234,9 @@ class LivestreamRecorder:
             stream["_last_growth_ts"]     = time.time()
             stream["_watchdog_triggered"] = False
             stream["_part_started_ts"]    = time.time()
+            #  What this process can do, not what the recorder can: see
+            #  `_cookie_flip_check`, which is the only reader.
+            stream["_cookies_at_spawn"]   = ls_common.youtube_anon_blocked()
             logger.info(
                 f"Part {part_num:02d} started: {title} "
                 f"(PID {process.pid}, log: {os.path.basename(log_path)})"
@@ -1517,12 +1534,49 @@ class LivestreamRecorder:
                     #  the same entry. Holding this one open cannot catch that
                     #  and stops nothing else.
                     if stream["_from_start"] and self._part_merged(title, part_num):
+                        #  ── OR FETCH IT AGAIN, IF IT WAS LONG ENOUGH ──────
+                        #
+                        #  Completing here is right and is still what happens
+                        #  to most captures: there is nothing to resume and a
+                        #  restart would only rediscover that. What it costs
+                        #  is the TAIL — the part died to an expired manifest
+                        #  while the broadcast ran on, and nothing else will
+                        #  ever fetch those hours.
+                        #
+                        #  So for a capture that has already run long enough
+                        #  to be worth the bandwidth, the broadcast is pulled
+                        #  from the start a second time, beside the first. Two
+                        #  from-start parts are the same footage twice and
+                        #  must never be concatenated: `_overlapping_parts`
+                        #  names the shorter and `_merge_parts` keeps whichever
+                        #  actually reaches the end.
+                        #
+                        #  ONCE. A recovery that dies the same way completes,
+                        #  or this is a loop that re-downloads the stream for
+                        #  as long as it stays live.
+                        began = (stream.get("_record_start_epoch")
+                                 or stream.get("_part_started_ts") or 0)
+                        ran = time.time() - float(began or time.time())
+                        if (stream.get("_truncated_why")
+                                and not stream.get("_recovered")
+                                and ran >= RECOVER_AFTER_S):
+                            stream["_recovered"] = True
+                            stream["_recover_now"] = True
+                            stream["_restart_count"] = 0
+                            logger.error(
+                                f"Part {part_num:02d} died to its manifest "
+                                f"{ran / 3600:.1f}h in and cannot be resumed; "
+                                f"pulling the broadcast again from the start "
+                                f"into the next part. The two are not "
+                                f"concatenated — the complete one is kept: "
+                                f"{title}")
+                            self._record_video(stream_key)
+                            return
                         logger.error(
                             f"Part {part_num:02d} rc=0 instantly and its merged "
                             f"file is already on disk — a restart cannot add "
                             f"to it. Completing: {title}")
-                        if not self._abandon_video(stream_key, title):
-                            self._handle_completion(stream_key)
+                        self._handle_completion(stream_key)
                         return
                     # Pathological: rc=0 within seconds while still live = the
                     # 642 "already downloaded" loop. Charge the budget and back
@@ -1530,8 +1584,7 @@ class LivestreamRecorder:
                     stream["_restart_count"] = stream.get("_restart_count", 0) + 1
                     if stream["_restart_count"] >= RESTART_MAX:
                         logger.error(f"Part {part_num:02d} rc=0 instant-looping {RESTART_MAX}x; stopping: {title}")
-                        if not self._abandon_video(stream_key, title):
-                            self._handle_completion(stream_key)
+                        self._handle_completion(stream_key)
                         return
                     logger.warning(f"Part {part_num:02d} rc=0 after {elapsed:.0f}s, still live; backoff {stream['_restart_count']}/{RESTART_MAX}: {title}")
                     time.sleep(RESTART_DELAY_S)
@@ -1617,8 +1670,16 @@ class LivestreamRecorder:
             # could not get video threw away a whole stream's chat three
             # minutes in. Video and chat fail independently; let chat run on
             # and finish the capture when the broadcast actually ends.
-            if not self._abandon_video(stream_key, title):
-                self._handle_completion(stream_key)
+            chat = stream.get("chat_thread")
+            if chat and chat.is_alive() and self._source_still_live(stream):
+                logger.warning(
+                    f"Video abandoned but {title} is still live; chat keeps "
+                    f"recording until the stream ends")
+                stream["_video_abandoned"] = True
+                threading.Thread(target=self._wait_chat_then_complete,
+                                 args=(stream_key,), daemon=True).start()
+                return
+            self._handle_completion(stream_key)
             return
 
         stream["_restart_count"] = restart_count + 1
@@ -1652,6 +1713,7 @@ class LivestreamRecorder:
                     try:
                         self._sample_stream(stream, now)
                         self._watchdog_check(stream_key, stream, now)
+                        self._cookie_flip_check(stream_key, stream)
                     except Exception as e:
                         logger.error(f"Monitor error on {stream_key}: {e}")
             except Exception as e:
@@ -1719,6 +1781,68 @@ class LivestreamRecorder:
                     f"Bitrate probed for {title}: "
                     f"{bitrate / 1_000_000:.2f} Mbps"
                 )
+
+    def _cookie_flip_check(self, stream_key: str, stream: dict):
+        """Restart a YouTube part that has outlived its own access.
+
+        A CAPTURE CANNOT CHANGE ITS MIND MID-FLIGHT. The recorder learns that
+        anonymous access has been bot-checked and switches to cookies for
+        everything it starts AFTERWARDS -- probes, later parts -- while the
+        yt-dlp already holding part01 keeps the session it was born with.
+        That session is now worth nothing the moment its format urls expire:
+        the refresh re-asks the same anonymous clients, they no longer answer
+        with those formats, and yt-dlp finalises what it has and exits 0.
+
+        Entry: a stream that started 11:03 anonymous, was bot-checked at
+        14:08, and died at 16:04 five hours in -- with the merged part01 on
+        disk by then, which cannot be resumed at all. Between 14:08 and 16:04
+        it was still resumable and nothing acted on the two hours of warning.
+
+        RESUMABLE IS THE WHOLE CONDITION. While the per-format files are
+        there, `.ytdl` state is there with them and a restart continues the
+        same download -- now with cookies, because `ytdlp_live_cmd` reads the
+        same flag this does. Once the merge has happened there is nothing to
+        continue and killing the process would only lose what is running.
+
+        Killing is the mechanism rather than a new road: the monitor sees a
+        non-zero exit, spends one restart from the budget and re-invokes the
+        same part. The failure modes that budget was built for are unchanged.
+        """
+        if stream.get("platform") != "youtube":
+            return
+        blocked = ls_common.youtube_anon_blocked()
+        had = stream.get("_cookies_at_spawn")
+        if had is None or blocked == had:
+            return
+        #  Only ever anonymous -> cookies. The other direction is access being
+        #  restored, which costs a running capture nothing.
+        if not blocked:
+            stream["_cookies_at_spawn"] = blocked
+            return
+        proc = stream.get("video_process")
+        if proc is None or proc.poll() is not None:
+            return
+        title = stream.get("stream_title")
+        part_num = stream.get("_current_part_num")
+        if title is None or part_num is None:
+            return
+        if self._part_merged(title, part_num):
+            logger.error(
+                f"Part {part_num:02d} was started without cookies and YouTube "
+                f"has since bot-checked, but its merged file is already on "
+                f"disk — nothing left to resume: {title}")
+            stream["_cookies_at_spawn"] = blocked
+            return
+        logger.warning(
+            f"Part {part_num:02d} was started without cookies and YouTube has "
+            f"since bot-checked; restarting it so it resumes WITH them before "
+            f"its urls expire: {title}")
+        stream["_cookies_at_spawn"] = blocked
+        stream["_retry_part"] = True
+        try:
+            proc.terminate()
+        except Exception as e:                           # noqa: BLE001
+            logger.error(f"Could not stop part {part_num:02d}: {e}")
 
     def _watchdog_check(self, stream_key: str, stream: dict, now: float):
         """Kill yt-dlp if file hasn't grown in WATCHDOG_STALL_S seconds."""
@@ -1822,6 +1946,40 @@ class LivestreamRecorder:
             by_num[h.get("num")] = h
         drop = set()
         now = time.time()
+
+        #  ── AND TWO PARTS THAT BOTH START AT THE BROADCAST START ──────────
+        #
+        #  The clock test below cannot see this one, and says so: a from-start
+        #  part downloads the past quickly by design, so holding more footage
+        #  than it ran proves nothing about it. That exemption was written
+        #  when only part01 was ever from-start. The truncation recovery makes
+        #  a SECOND one — a part re-pulled from the start because the first
+        #  died to an expired manifest — and two parts that both begin at zero
+        #  are the same footage twice however honestly each was fetched.
+        #
+        #  One of them is a prefix of the other, so this names the shorter
+        #  ones and `_merge_parts` keeps what is left. Which is the complete
+        #  one is ITS question, not this one's: see the span check there,
+        #  because "longest" and "reaches back to the start" are not the same
+        #  claim and the difference is a recording with its head missing.
+        froms = []
+        for path in parts:
+            m = re.search(r"\.part(\d{2})\.[^.]+$", os.path.basename(path))
+            h = by_num.get(int(m.group(1))) if m else None
+            if h and h.get("from_start"):
+                froms.append((path, ls_common.probe_duration(path) or 0.0))
+        if len(froms) > 1:
+            longest = max(froms, key=lambda x: x[1])[0]
+            for path, dur in froms:
+                if path is longest:
+                    continue
+                logger.error(
+                    f"parts: {os.path.basename(path)} and "
+                    f"{os.path.basename(longest)} both start at the broadcast "
+                    f"start ({int(dur)}s and "
+                    f"{int(max(froms, key=lambda x: x[1])[1])}s) — one holds "
+                    f"the other, so they must not be concatenated.")
+                drop.add(path)
         for path in parts:
             m = re.search(r"\.part(\d{2})\.[^.]+$", os.path.basename(path))
             if not m:
@@ -1881,6 +2039,44 @@ class LivestreamRecorder:
         overlap = self._overlapping_parts(parts, history)
         if overlap:
             keep = max(parts, key=lambda p: ls_common.probe_duration(p) or 0)
+            #  ── LONGEST IS NOT THE SAME CLAIM AS COMPLETE ─────────────────
+            #
+            #  Keeping the longest alone is right when it reaches back to the
+            #  broadcast start, which is what a re-pull does and why this
+            #  branch exists. It is WRONG for one that starts late: YouTube's
+            #  DVR window is not guaranteed to still hold the beginning hours
+            #  later, and a part fetched from where the window now begins can
+            #  be the longest file here while missing the first hour of the
+            #  stream. Kept alone, that loses a head nothing can get back.
+            #
+            #  The span is the test. The first part started at the broadcast
+            #  start; this runs at completion, so `now` is the end. Anything
+            #  that genuinely covers the broadcast holds about that much.
+            span = None
+            if history:
+                first = min((h.get("started_ts") for h in history
+                             if h.get("started_ts")), default=None)
+                if first:
+                    span = time.time() - float(first)
+            kdur = ls_common.probe_duration(keep) or 0.0
+            if span and kdur < span - 300:
+                #  The one that starts at zero is the first one. A correct
+                #  short recording beats a longer one with its head missing,
+                #  and both stay on disk either way.
+                by_num_path = {}
+                for p in parts:
+                    m = re.search(r"\.part(\d{2})\.[^.]+$", os.path.basename(p))
+                    if m:
+                        by_num_path[int(m.group(1))] = p
+                earliest = by_num_path.get(min(by_num_path)) if by_num_path else None
+                if earliest and earliest != keep:
+                    logger.error(
+                        f"parts: {os.path.basename(keep)} is the longest "
+                        f"({int(kdur)}s) but the broadcast ran {int(span)}s — "
+                        f"it does not reach back to the start. Keeping "
+                        f"{os.path.basename(earliest)} instead; everything "
+                        f"stays on disk.")
+                    keep = earliest
             logger.warning(
                 f"parts: keeping {os.path.basename(keep)} alone and leaving "
                 f"{len(parts) - 1} overlapping part(s) on disk rather than "
@@ -2611,17 +2807,6 @@ class LivestreamRecorder:
     # see the broadcast end by itself, so liveness is what ends this, and the
     # cap is only a backstop against a probe that never gives a clear answer.
     ABANDONED_MAX_S = 12 * 3600
-
-    def _abandon_video(self, stream_key: str, title: str) -> bool:
-        stream = self.active_streams.get(stream_key)
-        chat = stream and stream.get("chat_thread")
-        if not (chat and chat.is_alive() and self._source_still_live(stream)):
-            return False
-        logger.warning(f"Video abandoned but {title} is still live; chat keeps "
-                       f"recording until the stream ends")
-        threading.Thread(target=self._wait_chat_then_complete,
-                         args=(stream_key,), daemon=True).start()
-        return True
 
     def _wait_chat_then_complete(self, stream_key: str):
         """
