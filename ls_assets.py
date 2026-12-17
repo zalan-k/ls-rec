@@ -64,6 +64,12 @@ TIMEOUT_S = 20
 MAX_BYTES = 8 * 1024 * 1024
 
 TWITCH_EMOTE = "https://static-cdn.jtvnw.net/emoticons/v2/{id}/{fmt}/dark/3.0"
+# The two third-party libraries, whose emotes are bare words rather than
+# `:tokens:` -- see `third_party_words` in ls_chat. Both serve one file per
+# size and that file animates or does not according to the emote; there is no
+# separate still to ask for, so the renderer gets one picture either way.
+SEVENTV_EMOTE = "https://cdn.7tv.app/emote/{id}/{size}"
+BTTV_EMOTE = "https://cdn.betterttv.net/emote/{id}/{size}"
 
 # Google's image hosts take a size on the end of the URL — `=w48-h48-c-k-nd` —
 # and the dump offers 24 and 48. Cutting it off asks for the original, which is
@@ -180,6 +186,24 @@ def save_names(root: str, tree: str, doc: dict) -> None:
             os.remove(tmp)
         except OSError:
             pass
+
+
+def _emote_sources(header: dict) -> dict:
+    """Every platform whose emotes this header names, bare words included.
+
+    THE BARE WORDS JOIN THE EMOTE TREE rather than getting one of their own:
+    they are emotes, they are addressed the same way, and a separate tree
+    would mean a second index and a second sweep for no difference.
+
+    `clash` is a list of codes both providers claim -- not a provider -- so it
+    is dropped here. Which of the two a viewer actually saw is the renderer's
+    question and the merged file keeps the list for it.
+    """
+    out = dict(header.get("emotes") or {})
+    for prov, recs in (header.get("words") or {}).items():
+        if prov != "clash" and isinstance(recs, dict):
+            out[prov] = recs
+    return out
 
 
 def _display_name(tree: str, key: str, rec: dict) -> str:
@@ -328,6 +352,18 @@ def _emote_targets(platform: str, rec: dict) -> tuple[str, str, list[tuple[str, 
         big = _full_size(url)
         return (f"youtube/{eid}", f"emotes/youtube/{eid}.png",
                 ([(big, "png")] if big else []) + [(url, "png")])
+    #  WEBP FROM BOTH, AND THAT IS MEASURED rather than assumed. 7TV answers
+    #  `<size>.webp` with image/webp; BTTV answers a bare `<size>` with
+    #  image/png and the same path plus `.webp` with image/webp. One format
+    #  for both providers means one extension on disk and one thing for the
+    #  renderer to address, and webp carries the animated ones at a fraction
+    #  of a gif. The larger size first: 4x is not minted for every older
+    #  emote, so 2x is the one that is always there.
+    if platform in ("7tv", "bttv"):
+        base = SEVENTV_EMOTE if platform == "7tv" else BTTV_EMOTE
+        return (f"{platform}/{eid}", f"emotes/{platform}/{eid}.webp",
+                [(base.format(id=eid, size="4x.webp"), "webp"),
+                 (base.format(id=eid, size="2x.webp"), "webp")])
     return None
 
 
@@ -420,7 +456,7 @@ def harvest(config: dict, header: dict, *, force: bool = False) -> dict:
     helix_asked = False
     down = False
 
-    for tree, source in (("emotes", header.get("emotes") or {}),
+    for tree, source in (("emotes", _emote_sources(header)),
                          ("badges", header.get("badges") or {}),
                          # Absent from every merged file written before gifts
                          # were read at all, which `or {}` makes a no-op
