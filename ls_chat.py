@@ -24,6 +24,7 @@ import os
 import re
 import statistics
 import sys
+import urllib.request
 from dataclasses import dataclass
 from typing import Optional
 
@@ -1418,8 +1419,91 @@ def _same_words(said: dict, platform: str, m) -> bool:
     return False
 
 
+# ── third-party emote libraries ───────────────────────────────────────────
+#
+# 7TV and BTTV are separate services with separate sets, and this channel runs
+# both. Their emotes are BARE WORDS -- `ok` in a message IS the picture, which
+# is what the extensions do in live chat and therefore what an archive of that
+# chat has to reproduce. They cannot live in `emotes`: every key there is
+# `:name:` and the reader's scan begins at a colon.
+#
+# FETCHED AT MERGE AND WRITTEN DOWN, because neither API carries history. Both
+# answer with the set as it stands today, and 7TV's per-emote `timestamp` is
+# the emote's own creation date rather than the day this channel enabled it --
+# hers predate her `linked_at` by eight months. So the only honest record of
+# what was live during a stream is the one taken when that stream is merged.
+
+SEVENTV_USER = "https://api.7tv.app/v3/users/twitch/{id}"
+BTTV_USER = "https://api.betterttv.net/3/cached/users/twitch/{id}"
+
+
+def _get_json(url: str, timeout: int = 15):
+    req = urllib.request.Request(url, headers={"accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read())
+    except Exception:
+        return None
+
+
+def seventv_words(user_id: str) -> dict:
+    """7TV's set for a Twitch id. The set rides along in the user response."""
+    d = _get_json(SEVENTV_USER.format(id=user_id))
+    out: dict[str, dict] = {}
+    for e in ((d or {}).get("emote_set") or {}).get("emotes") or []:
+        name = str(e.get("name") or "")
+        #  `flags & 1` is zero-width: an overlay that is not a word of its own.
+        if not name or (e.get("flags") or 0) & 1:
+            continue
+        out[name] = {"id": str(e.get("id") or ""),
+                     "animated": bool((e.get("data") or {}).get("animated"))}
+    return out
+
+
+def bttv_words(user_id: str) -> dict:
+    """BTTV's set. `sharedEmotes` are live in the channel too, so both lists."""
+    d = _get_json(BTTV_USER.format(id=user_id))
+    out: dict[str, dict] = {}
+    for e in ((d or {}).get("channelEmotes") or []) + ((d or {}).get("sharedEmotes") or []):
+        code = str(e.get("code") or "")
+        if not code:
+            continue
+        out[code] = {"id": str(e.get("id") or ""),
+                     "animated": bool(e.get("animated"))}
+    return out
+
+
+def third_party_words(user_id) -> dict:
+    """Both libraries, nested by provider, and the codes they disagree about.
+
+    NESTED FOR THE REASON `emotes` IS: the id namespaces differ and each
+    provider's CDN path is built differently, so a reader needs the origin to
+    resolve one. `clash` is written down rather than settled here -- which
+    picture a viewer saw depends on which extension they were running, and a
+    merge guessing at that would be inventing the answer rather than keeping
+    it. The reader states its own order and this says when it mattered.
+
+    An unreachable API is an empty provider, not a failed merge: the chat is
+    the thing being saved and it is complete without this.
+    """
+    uid = str(user_id or "").strip()
+    if not uid:
+        return {}
+    seven, bttv = seventv_words(uid), bttv_words(uid)
+    out: dict = {}
+    if seven:
+        out["7tv"] = seven
+    if bttv:
+        out["bttv"] = bttv
+    clash = sorted(set(seven) & set(bttv))
+    if clash:
+        out["clash"] = clash
+    return out
+
+
 def merge(paths: list[str], ref="youtube", zeros: Optional[dict] = None,
-          fallback_zeros: Optional[dict] = None) -> dict:
+          fallback_zeros: Optional[dict] = None,
+          words: Optional[dict] = None) -> dict:
     """
     Merge converted sources onto one timeline, tagging each message `origin`.
 
@@ -1433,6 +1517,10 @@ def merge(paths: list[str], ref="youtube", zeros: Optional[dict] = None,
     `fallback_zeros` is the same shape but applies only where the file carried
     no zero of its own, so a caller can offer known values without overriding
     what the capture actually says.
+
+    `words` is the third-party emote libraries as `third_party_words` returns
+    them, passed in rather than fetched here so the merge stays something a
+    test can run without a network.
     """
     zeros = zeros or {}
     convs = [convert_file(p) for p in paths]
@@ -1626,6 +1714,9 @@ def merge(paths: list[str], ref="youtube", zeros: Optional[dict] = None,
                          **got}
                         for p, c, got in zip(paths, convs, mine)],
             "emotes": emotes,
+            #  Bare words, by provider. Absent when nobody asked for them or
+            #  neither API answered -- a reader keys on its presence.
+            **({"words": words} if words else {}),
             "badges": badges,
             "gifts": gifts,
         },

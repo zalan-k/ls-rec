@@ -3296,11 +3296,15 @@ def cmd_merge_chat(config: dict, index: int, ref="youtube",
     #  quietly holds less than it was given — and then the merged file exists,
     #  so `_pipeline` calls the entry finished and the omission sticks. So the
     #  clock gets asked for, and unattended the merge is not written at all.
+    #  ONCE, ABOVE THE LOOP. The loop re-merges when somebody answers the clock
+    #  question, and the libraries are the same on the second press as the
+    #  first -- so asking twice would be two round trips for one answer.
+    words = ls_chat.third_party_words(config.get("twitch_user_id"))
     res = None
     while True:
         try:
             res = ls_chat.merge(sources, ref=ref, zeros=given,
-                                fallback_zeros=fallback)
+                                fallback_zeros=fallback, words=words)
         except (ValueError, json.JSONDecodeError) as e:
             print(f"  ✗ {e}\n")
             # "no source has an absolute reference" is the same problem as one
